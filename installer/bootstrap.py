@@ -269,6 +269,66 @@ def bootstrap_uv() -> Path:
 
 
 # ---------------------------------------------------------------------------
+# git for uv's `git+https://...` requirements
+# ---------------------------------------------------------------------------
+def ensure_git_on_path() -> str:
+    """Return a PATH string that includes a git.exe/git binary.
+
+    uv needs a real `git` on PATH to resolve `moge @ git+https://...`.
+    A double-clicked .bat inherits the user's PATH, which on some Windows
+    setups has no git even though a portable copy exists elsewhere. Locate
+    one and prepend its directory so subprocesses can find it.
+    """
+    if shutil.which("git"):
+        return os.environ.get("PATH", "")
+
+    candidates = []
+    if IS_WIN:
+        candidates += [
+            r"C:\Program Files\Git\cmd",
+            r"C:\Program Files\Git\bin",
+            r"C:\Program Files (x86)\Git\cmd",
+            r"C:\Users\Administrator\AppData\Local\Programs\Git\cmd",
+        ]
+    for base in (
+        os.environ.get("LOCALAPPDATA", ""),
+        os.environ.get("USERPROFILE", ""),
+        str(Path.home()),
+    ):
+        if not base:
+            continue
+        candidates += [
+            os.path.join(base, ".workbuddy", "binaries", "PortableGit"),
+            os.path.join(base, "WorkBuddy", "resources", "vendor", "PortableGit"),
+        ]
+    # Also search any drive roots the WorkBuddy app may live on (Y:, etc.).
+    for drive in ("Y:", "C:", "D:", "E:", "Z:"):
+        candidates += [
+            drive + os.sep + "wb\\WorkBuddy\\resources\\vendor\\PortableGit",
+        ]
+
+    git_name = "git.exe" if IS_WIN else "git"
+    extra_dirs = []
+    seen = set()
+    for base in candidates:
+        if not base or base in seen:
+            continue
+        seen.add(base)
+        # git may sit at the root, in cmd/, or in mingw64/bin/ / usr/bin/.
+        for sub in ("", "cmd", "bin", "mingw64\\bin", "usr\\bin"):
+            d = os.path.join(base, sub) if sub else base
+            if (Path(d) / git_name).is_file() and d not in extra_dirs:
+                extra_dirs.append(d)
+
+    if not extra_dirs:
+        log("    WARNING: no git.exe found; git+ requirements may fail")
+        return os.environ.get("PATH", "")
+
+    log(f"    using git from: {extra_dirs[0]}")
+    return os.pathsep.join(extra_dirs) + os.pathsep + os.environ.get("PATH", "")
+
+
+# ---------------------------------------------------------------------------
 # venv + requirements
 # ---------------------------------------------------------------------------
 def requirements_for_profile(profile: str) -> Path:
@@ -326,6 +386,101 @@ def requirements_for_profile(profile: str) -> Path:
     return dst
 
 
+# git+https dependencies that some environments cannot clone (proxy 502 /
+# no git on PATH). We fetch the same pinned commits via codeload (plain HTTP
+# tarball, far more reliable in CN networks) and install them from local
+# paths. Order matters: utils3d and pipeline are pulled in by MoGe's own
+# pyproject, so we vendor them first and patch MoGe's pyproject to point at
+# the local copies before handing everything to pip.
+_GIT_VENDORED = {
+    "utils3d": ("EasternJournalist/utils3d",
+                "3fab839f0be9931dac7c8488eb0e1600c236e183"),
+    "pipeline": ("EasternJournalist/pipeline",
+                 "866f059d2a05cde05e4a52211ec5051fd5f276d6"),
+    "moge": ("microsoft/MoGe",
+             "07444410f1e33f402353b99d6ccd26bd31e469e8"),
+}
+
+
+def _fetch_github_tarball(repo: str, commit: str, dest: Path) -> Path:
+    """Download one pinned commit as a tarball and return the unpacked root."""
+    marker = dest / f".{commit}.ok"
+    roots = [p for p in dest.iterdir() if p.is_dir()] if dest.exists() else []
+    if marker.is_file() and roots:
+        return roots[0]
+    dest.mkdir(parents=True, exist_ok=True)
+    archive = dest / "src.tar.gz"
+    url = f"https://codeload.github.com/{repo}/tar.gz/{commit}"
+    log(f"    fetching {repo} @ {commit[:8]} from codeload")
+    with urllib.request.urlopen(url, timeout=180) as r, open(archive, "wb") as f:
+        shutil.copyfileobj(r, f)
+    import tarfile
+    with tarfile.open(archive) as t:
+        t.extractall(dest)
+    archive.unlink(missing_ok=True)
+    roots = [p for p in dest.iterdir() if p.is_dir()]
+    if not roots:
+        fail(f"tarball for {repo} had no top-level folder")
+    marker.write_text(commit, encoding="utf-8")
+    return roots[0]
+
+
+def vendor_git_requirements(req: Path) -> Path:
+    """Replace git+ requirements with locally vendored source trees.
+
+    Returns the path to a requirements file with no git+ URLs. If anything
+    fails, returns the original `req` so the normal git-based path is tried.
+    """
+    text = req.read_text(encoding="utf-8")
+    if "git+https://" not in text:
+        return req
+
+    step("Phase 2b/5  Vendor git-based requirements from codeload")
+    src_root = TOOLS_DIR / "git_vendor"
+    try:
+        roots = {}
+        for name, (repo, commit) in _GIT_VENDORED.items():
+            roots[name] = _fetch_github_tarball(repo, commit, src_root / name)
+
+        # Patch MoGe's pyproject to use the local utils3d / pipeline trees.
+        # Both are declared as `pkg @ git+https://...` in its dependencies.
+        pp = roots["moge"] / "pyproject.toml"
+        if pp.is_file():
+            ptext = pp.read_text(encoding="utf-8")
+            u_dir = roots["utils3d"].as_posix()
+            p_dir = roots["pipeline"].as_posix()
+            import re
+            ptext = re.sub(
+                r'"utils3d\s*@\s*git\+https://[^"]+"',
+                f'"utils3d @ file:///{u_dir.lstrip(chr(47))}"', ptext)
+            ptext = re.sub(
+                r'"pipeline\s*@\s*git\+https://[^"]+"',
+                f'"pipeline @ file:///{p_dir.lstrip(chr(47))}"', ptext)
+            pp.write_text(ptext, encoding="utf-8")
+            log("    patched MoGe pyproject to use local utils3d/pipeline")
+
+        # Rewrite the top-level requirements: moge line -> local path;
+        # drop any stray utils3d/pipeline git lines (MoGe brings them in).
+        out_lines = []
+        for line in text.splitlines():
+            stripped = line.strip()
+            if stripped.startswith("moge @ git+") or stripped.startswith("git+") and "MoGe" in stripped:
+                out_lines.append(f"moge @ file:///{roots['moge'].as_posix().lstrip('/')}")
+                continue
+            if "git+https://" in stripped and (
+                    "utils3d" in stripped or "pipeline" in stripped):
+                continue
+            out_lines.append(line)
+        vendored_req = DEPS_DIR / "requirements.local.txt"
+        vendored_req.write_text("\n".join(out_lines) + "\n", encoding="utf-8")
+        log("    all git+ requirements vendored locally; no git clone needed")
+        return vendored_req
+    except Exception as e:
+        log(f"    WARNING: could not vendor git requirements ({e});")
+        log("    falling back to git-based install")
+        return req
+
+
 def ensure_venv(uv: Path, req: Path) -> Path:
     step("Phase 2/5  Create Python 3.12 venv and install packages")
     py = VENV_DIR / PY_REL
@@ -350,13 +505,21 @@ def ensure_venv(uv: Path, req: Path) -> Path:
     if not py.is_file():
         fail("venv Python was not created: " + str(py))
 
+    # Turn git+ requirements into local sources so no git clone is needed.
+    # This survives CN networks where github.com clone is often blocked,
+    # while codeload tarballs remain reachable.
+    install_req = vendor_git_requirements(req)
+
     log("    installing requirements (this is the large step, be patient)")
     env = os.environ.copy()
     env["UV_PYTHON_INSTALL_DIR"] = str(TOOLS_DIR / "python")
-    # git is required for the `moge @ git+...` line. uv can fetch via its own
-    # git client, so no separate git install is needed here.
+    # Keep git on PATH as a fallback for any git+ line we could not vendor.
+    env["PATH"] = ensure_git_on_path()
+    # unsafe-best-match lets uv resolve packages such as iopath that exist
+    # on PyPI but not on the PyTorch CUDA index; without it resolution fails.
     try:
-        run([uv, "pip", "install", "--python", str(py), "-r", str(req)], env=env)
+        run([uv, "pip", "install", "--index-strategy", "unsafe-best-match",
+             "--python", str(py), "-r", str(install_req)], env=env)
     except subprocess.CalledProcessError as e:
         fail(f"pip install failed (exit {e.returncode}). Check the log above.")
 
