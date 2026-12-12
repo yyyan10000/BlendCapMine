@@ -1,6 +1,7 @@
-# BlendCap public source repo — keep the paid/heavy/private parts out even if
-# someone copies a full working tree in here by accident.
-installer/
+# BlendCap public source repo
+# NOTE: installer/ is now TRACKED — it holds the open-source one-click
+# dependency installer contributed for source builds. Only generated runtime
+# artifacts inside it are ignored (see the specific patterns below).
 _offline_stash/
 venv/
 checkpoints/
@@ -8,6 +9,8 @@ __pycache__/
 *.pyc
 install_marker.json
 install.log
+installer/_tools/
+installer/*.part
 *.blend1
 .DS_Store
 Thumbs.db

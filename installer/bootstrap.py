@@ -1,0 +1,467 @@
+#!/usr/bin/env python3
+"""
+BlendCap dependency bootstrapper (open-source build).
+
+This is the missing "one-click dependency installer" for the public source
+repository. It is invoked by install.bat / install.sh, which Blender's
+"Install Dependencies" button launches with the BLENDCAP_* environment
+variables set (see blendcap/operators_pipeline.py).
+
+It reproduces what the paid installer does, using only public resources:
+  1. Bootstrap uv (fast Python package manager) if not present.
+  2. Provision a managed CPython 3.12 if the system has none (uv does this).
+  3. Create <deps>/venv and install requirements.txt, selecting the torch /
+     onnxruntime wheel set appropriate for the detected GPU.
+  4. Download the public models (YOLO, MoGe, MediaPipe) and the OPTIONAL
+     ONNX exports, with mirror fallback and resumable downloads.
+  5. Detect the gated SAM 3D Body model: if an HF token is available it is
+     downloaded; otherwise the script stops with exact instructions instead
+     of pretending success.
+  6. Write install_marker.json + the deps revision stamp so the add-on reports
+     "Dependencies installed".
+
+Design goals: idempotent, resumable, never writes a success marker unless the
+environment is genuinely usable, and never embeds any credential.
+
+Environment variables (all optional except when launched by Blender):
+  BLENDCAP_DEPS_DIR        Target dependency folder (default: <addon>/deps)
+  BLENDCAP_ADDON_ROOT      Installed add-on root (default: parent of this file)
+  BLENDCAP_DEPS_REVISION   Revision stamp to write (default: 1)
+  BLENDCAP_GFX_OFF_ACK     "1" if the user accepted installing without the GPU
+  BLENDCAP_GPU_PROFILE     Override: cuda128 | dml | cpu | rocm71
+  BLENDCAP_PYTHON_TAG      Python tag for the venv (default: 3.12)
+  BLENDCAP_UV              Path to a uv executable (otherwise auto-detected)
+  BLENDCAP_HF_ENDPOINT     HF endpoint (default: https://hf-mirror.com)
+  HF_TOKEN / HUGGING_FACE_HUB_TOKEN   Token for the gated SAM model
+  BLENDCAP_SKIP_MODELS     "1" to install only the Python environment
+  BLENDCAP_SKIP_ONNX       "1" to skip the optional ONNX export pack
+  BLENDCAP_REINSTALL       "1" to rebuild an existing venv from scratch
+"""
+
+from __future__ import annotations
+
+import os
+import platform
+import shutil
+import subprocess
+import sys
+import time
+import urllib.request
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+ADDON_ROOT = Path(os.environ.get("BLENDCAP_ADDON_ROOT", str(HERE.parent))).resolve()
+DEPS_DIR = Path(os.environ.get("BLENDCAP_DEPS_DIR", str(ADDON_ROOT / "deps"))).resolve()
+VENV_DIR = DEPS_DIR / "venv"
+CHECKPOINTS = DEPS_DIR / "checkpoints"
+REVISION = os.environ.get("BLENDCAP_DEPS_REVISION", "1").strip() or "1"
+PY_TAG = os.environ.get("BLENDCAP_PYTHON_TAG", "3.12").strip() or "3.12"
+HF_ENDPOINT = os.environ.get("BLENDCAP_HF_ENDPOINT", "https://hf-mirror.com").rstrip("/")
+
+IS_WIN = os.name == "nt"
+# Path to the interpreter *inside* VENV_DIR (venv root is already included in
+# VENV_DIR, so this must NOT repeat the "venv" component).
+PY_REL = r"Scripts\python.exe" if IS_WIN else "bin/python"
+UV_EXE_NAME = "uv.exe" if IS_WIN else "uv"
+TOOLS_DIR = DEPS_DIR / "_tools"
+
+_LOG_LINE = "=" * 72
+
+
+def log(msg: str = "") -> None:
+    print(msg, flush=True)
+
+
+def step(title: str) -> None:
+    log()
+    log(_LOG_LINE)
+    log(f"  {title}")
+    log(_LOG_LINE)
+
+
+def fail(msg: str, code: int = 1) -> "None":
+    log(f"\n[BlendCap] ERROR: {msg}")
+    log("[BlendCap] Install did not complete. Re-run to resume; finished")
+    log("[BlendCap] downloads are kept.")
+    write_marker("failed", detail=msg)
+    sys.exit(code)
+
+
+def run(cmd, *, check=True, env=None, capture=False):
+    log(f"    $ {' '.join(str(c) for c in cmd)}")
+    if capture:
+        return subprocess.run(
+            [str(c) for c in cmd], check=check, env=env,
+            text=True, encoding="utf-8", errors="replace",
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    return subprocess.run([str(c) for c in cmd], check=check, env=env)
+
+
+# ---------------------------------------------------------------------------
+# Markers / stamps — the contract the add-on reads back (helpers.py).
+# ---------------------------------------------------------------------------
+def write_marker(status: str, gpu_type: str = "", extra: str = "",
+                 gpu_description: str = "", detail: str = "") -> None:
+    import json
+    DEPS_DIR.mkdir(parents=True, exist_ok=True)
+    marker = {
+        "status": status,
+        "installer": "blendcap-open-installer",
+        "installer_version": "1.1.0",
+        "gpu_type": gpu_type,
+        "extra": extra,
+        "gpu_description": gpu_description,
+        "python_tag": PY_TAG,
+        "deps_revision": REVISION,
+        "platform": platform.system(),
+        "updated": time.strftime("%Y-%m-%d %H:%M:%S"),
+    }
+    if detail:
+        marker["detail"] = detail
+    # utf-8 (no BOM): read_install_marker() handles either, but plain is safest.
+    with open(DEPS_DIR / "install_marker.json", "w", encoding="utf-8") as f:
+        json.dump(marker, f, indent=2, ensure_ascii=False)
+        f.write("\n")
+    log(f"    wrote {DEPS_DIR / 'install_marker.json'} (status={status})")
+
+
+def write_stamp() -> None:
+    # helpers.deps_stamp_path() = dirname(dirname(<deps>/venv/Scripts/python.exe))
+    #                          = <deps>/venv/blendcap_deps_revision.txt
+    p = VENV_DIR / "blendcap_deps_revision.txt"
+    try:
+        VENV_DIR.mkdir(parents=True, exist_ok=True)
+        p.write_text(REVISION + "\n", encoding="utf-8")
+        log(f"    wrote {p}")
+    except OSError as e:
+        fail(f"Could not write deps revision stamp: {e}")
+
+
+# ---------------------------------------------------------------------------
+# GPU detection — mirrors helpers.separate_card_state() semantics.
+# ---------------------------------------------------------------------------
+def detect_gpu() -> dict:
+    """Return {vendor, description, nvidia}. Best-effort, no hard failure."""
+    info = {"vendor": "unknown", "description": "Unknown / not detected",
+            "nvidia": False}
+    if IS_WIN:
+        try:
+            out = subprocess.run(
+                ["powershell", "-NoProfile", "-Command",
+                 "Get-CimInstance Win32_VideoController | "
+                 "ForEach-Object { $_.Name }"],
+                capture_output=True, text=True, timeout=30).stdout
+            names = [n.strip() for n in out.splitlines() if n.strip()]
+            for n in names:
+                if "nvidia" in n.lower():
+                    info.update(vendor="nvidia", description=n, nvidia=True)
+                    return info
+            for n in names:
+                low = n.lower()
+                if any(k in low for k in ("radeon", "amd", "arc", "intel")):
+                    info.update(vendor="amd-intel", description=n)
+                    return info
+            if names:
+                info["description"] = names[0]
+        except Exception:
+            pass
+    else:
+        try:
+            out = subprocess.run(["lspci"], capture_output=True, text=True,
+                                 timeout=30).stdout
+            low = out.lower()
+            if "nvidia" in low:
+                info.update(vendor="nvidia", description="NVIDIA (lspci)",
+                            nvidia=True)
+            elif "amd" in low or "radeon" in low:
+                info["vendor"] = "amd"
+        except Exception:
+            pass
+    return info
+
+
+def choose_profile(gpu: dict) -> tuple[str, str, str]:
+    """Return (profile, gpu_type, gpu_description)."""
+    forced = os.environ.get("BLENDCAP_GPU_PROFILE", "").strip().lower()
+    if forced in ("cuda128", "dml", "cpu", "rocm71"):
+        mapping = {
+            "cuda128": ("cuda128", "nvidia", "NVIDIA (CUDA 12.8, forced)"),
+            "dml": ("dml", "amd-intel-win", "AMD/Intel (DirectML, forced)"),
+            "cpu": ("cpu", "cpu-linux" if not IS_WIN else "cpu-win",
+                    "CPU only (forced)"),
+            "rocm71": ("rocm71", "rocm", "AMD (ROCm 7.1, forced)"),
+        }
+        return mapping[forced]
+    if gpu["nvidia"]:
+        return "cuda128", "nvidia", gpu["description"] + " (CUDA 12.8)"
+    if IS_WIN and gpu["vendor"] == "amd-intel":
+        return "dml", "amd-intel-win", gpu["description"] + " (DirectML)"
+    return ("cpu", "cpu-win" if IS_WIN else "cpu-linux",
+            (gpu["description"] + " (CPU only)"))
+
+
+# ---------------------------------------------------------------------------
+# uv bootstrap
+# ---------------------------------------------------------------------------
+def find_uv() -> Path | None:
+    override = os.environ.get("BLENDCAP_UV", "").strip()
+    if override and Path(override).is_file():
+        return Path(override)
+    local = TOOLS_DIR / UV_EXE_NAME
+    if local.is_file():
+        return local
+    which = shutil.which("uv")
+    return Path(which) if which else None
+
+
+def bootstrap_uv() -> Path:
+    step("Phase 1/5  Locate or download uv")
+    uv = find_uv()
+    if uv:
+        log(f"    uv found: {uv}")
+        try:
+            log("    " + subprocess.run(
+                [str(uv), "--version"], capture_output=True, text=True,
+                check=True).stdout.strip())
+        except Exception:
+            pass
+        return uv
+
+    TOOLS_DIR.mkdir(parents=True, exist_ok=True)
+    if IS_WIN:
+        asset = "uv-x86_64-pc-windows-msvc.zip"
+    elif platform.machine().lower() in ("arm64", "aarch64"):
+        asset = "uv-aarch64-unknown-linux-musl.tar.gz" if sys.platform.startswith("linux") \
+            else "uv-aarch64-apple-darwin.tar.gz"
+    else:
+        asset = "uv-x86_64-unknown-linux-musl.tar.gz" if sys.platform.startswith("linux") \
+            else "uv-x86_64-apple-darwin.tar.gz"
+    url = "https://github.com/astral-sh/uv/releases/latest/download/" + asset
+    archive = TOOLS_DIR / asset
+    log(f"    downloading {url}")
+    try:
+        with urllib.request.urlopen(url, timeout=180) as r, open(archive, "wb") as f:
+            shutil.copyfileobj(r, f)
+    except Exception as e:
+        fail(f"Could not download uv: {e}")
+    try:
+        if archive.name.endswith(".zip"):
+            import zipfile
+            with zipfile.ZipFile(archive) as z:
+                z.extractall(TOOLS_DIR)
+        else:
+            import tarfile
+            with tarfile.open(archive) as t:
+                t.extractall(TOOLS_DIR)
+    except Exception as e:
+        fail(f"Could not extract uv: {e}")
+    uv = TOOLS_DIR / UV_EXE_NAME
+    if not uv.is_file():
+        # unpacked into a versioned folder on some tarballs — find it
+        matches = list(TOOLS_DIR.rglob(UV_EXE_NAME))
+        if not matches:
+            fail("uv extracted but executable not found")
+        uv = matches[0]
+    if not IS_WIN:
+        uv.chmod(0o755)
+    log(f"    uv ready: {uv}")
+    return uv
+
+
+# ---------------------------------------------------------------------------
+# venv + requirements
+# ---------------------------------------------------------------------------
+def requirements_for_profile(profile: str) -> Path:
+    """Write a profile-specific requirements file next to the base one."""
+    src = ADDON_ROOT / "requirements.txt"
+    if not src.is_file():
+        fail(f"requirements.txt not found at {src}")
+    lines = src.read_text(encoding="utf-8").splitlines()
+
+    torch_lines = {
+        "cuda128": [
+            "--extra-index-url https://download.pytorch.org/whl/cu128",
+            "torch==2.7.1+cu128",
+            "torchvision==0.22.1+cu128",
+            "torchaudio==2.11.0+cu128",
+            "onnxruntime-gpu==1.26.0",
+        ],
+        "rocm71": [
+            "--extra-index-url https://download.pytorch.org/whl/rocm7.1",
+            "torch==2.10.0+rocm7.1",
+            "torchvision==0.25.0+rocm7.1",
+            "torchaudio==2.10.0+rocm7.1",
+            "onnxruntime==1.26.0",
+        ],
+        "dml": [
+            "torch==2.4.1",
+            "torchvision==0.19.1",
+            "torch-directml==0.2.5.dev240914",
+            "onnxruntime-directml==1.24.4",
+        ],
+        "cpu": [
+            "torch==2.6.0",
+            "torchvision==0.21.0",
+            "torchaudio==2.11.0",
+            "onnxruntime==1.26.0",
+        ],
+    }[profile]
+
+    out: list[str] = []
+    skipped_block = False
+    for line in lines:
+        s = line.strip()
+        if s.startswith("--extra-index-url") or s.startswith("torch==") or \
+           s.startswith("torchvision==") or s.startswith("torchaudio==") or \
+           s.startswith("torch-directml==") or s.startswith("onnxruntime"):
+            if not skipped_block:
+                out.extend(torch_lines)
+                skipped_block = True
+            continue
+        out.append(line)
+    dst = DEPS_DIR / f"requirements.{profile}.txt"
+    DEPS_DIR.mkdir(parents=True, exist_ok=True)
+    dst.write_text("\n".join(out) + "\n", encoding="utf-8")
+    log(f"    wrote profile requirements: {dst}")
+    return dst
+
+
+def ensure_venv(uv: Path, req: Path) -> Path:
+    step("Phase 2/5  Create Python 3.12 venv and install packages")
+    py = VENV_DIR / PY_REL
+    reinstall = os.environ.get("BLENDCAP_REINSTALL", "0") == "1"
+    if reinstall and VENV_DIR.exists():
+        log("    BLENDCAP_REINSTALL=1 — removing existing venv")
+        shutil.rmtree(VENV_DIR, ignore_errors=True)
+
+    if py.is_file():
+        log(f"    venv already present: {py}")
+    else:
+        log(f"    creating venv at {VENV_DIR} (Python {PY_TAG})")
+        env = os.environ.copy()
+        env["UV_PYTHON_INSTALL_DIR"] = str(TOOLS_DIR / "python")
+        try:
+            run([uv, "venv", "--python", PY_TAG, str(VENV_DIR)], env=env)
+        except subprocess.CalledProcessError:
+            log("    --python 3.12 unavailable; asking uv to download it")
+            run([uv, "python", "install", PY_TAG,
+                 "--install-dir", str(TOOLS_DIR / "python")])
+            run([uv, "venv", "--python", PY_TAG, str(VENV_DIR)], env=env)
+    if not py.is_file():
+        fail("venv Python was not created: " + str(py))
+
+    log("    installing requirements (this is the large step, be patient)")
+    env = os.environ.copy()
+    env["UV_PYTHON_INSTALL_DIR"] = str(TOOLS_DIR / "python")
+    # git is required for the `moge @ git+...` line. uv can fetch via its own
+    # git client, so no separate git install is needed here.
+    try:
+        run([uv, "pip", "install", "--python", str(py), "-r", str(req)], env=env)
+    except subprocess.CalledProcessError as e:
+        fail(f"pip install failed (exit {e.returncode}). Check the log above.")
+
+    # Verify the imports the add-on relies on.
+    check = subprocess.run(
+        [str(py), "-c",
+         "import torch, onnxruntime, cv2, mediapipe, ultralytics, "
+         "huggingface_hub, moge; print('OK', torch.__version__)"],
+        capture_output=True, text=True)
+    if check.returncode != 0:
+        log("    WARNING: import check failed; details:")
+        log("    " + (check.stdout + check.stderr).strip().replace("\n", "\n    "))
+        fail("installed packages failed the import check")
+    log("    " + check.stdout.strip())
+    return py
+
+
+# ---------------------------------------------------------------------------
+# Models — delegate to download_models.py (shared with the add-on itself).
+# ---------------------------------------------------------------------------
+def install_models(py: Path) -> bool:
+    step("Phase 3/5  Download models")
+    if os.environ.get("BLENDCAP_SKIP_MODELS", "0") == "1":
+        log("    BLENDCAP_SKIP_MODELS=1 — skipping model downloads")
+        return False
+    dl = HERE / "download_models.py"
+    if not dl.is_file():
+        fail("download_models.py is missing from installer/")
+    env = os.environ.copy()
+    env["HF_ENDPOINT"] = HF_ENDPOINT
+    env["BLENDCAP_CHECKPOINTS"] = str(CHECKPOINTS)
+    env["PYTHONIOENCODING"] = "utf-8"
+    cmd = [str(py), str(dl), "--project-root", str(ADDON_ROOT),
+           "--checkpoints-dir", str(CHECKPOINTS)]
+    if os.environ.get("BLENDCAP_SKIP_ONNX", "0") == "1":
+        cmd.append("--skip-onnx")
+    token = os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN")
+    if token:
+        cmd += ["--hf-token", token]
+    result = run(cmd, env=env, check=False)
+    if result.returncode != 0:
+        fail("model download did not complete (see the messages above)")
+    return True
+
+
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
+def main() -> None:
+    log(_LOG_LINE)
+    log("  BlendCap - open-source dependency installer")
+    log(_LOG_LINE)
+    log(f"    addon root : {ADDON_ROOT}")
+    log(f"    deps dir   : {DEPS_DIR}")
+    log(f"    checkpoints: {CHECKPOINTS}")
+    log(f"    revision   : {REVISION}")
+    if not ADDON_ROOT.is_dir():
+        fail(f"Add-on root does not exist: {ADDON_ROOT}")
+    DEPS_DIR.mkdir(parents=True, exist_ok=True)
+    CHECKPOINTS.mkdir(parents=True, exist_ok=True)
+    write_marker("running")
+
+    gpu = detect_gpu()
+    profile, gpu_type, gpu_desc = choose_profile(gpu)
+    log(f"    GPU detected: {gpu['description']} -> profile={profile}")
+    log(f"    recording: gpu_type={gpu_type}, extra="
+        f"{'cuda' if profile=='cuda128' else 'directml' if profile=='dml' else 'rocm' if profile=='rocm71' else 'mps'}")
+
+    req = requirements_for_profile(profile)
+    uv = bootstrap_uv()
+    py = ensure_venv(uv, req)
+    models_ok = install_models(py)
+
+    if not models_ok:
+        log()
+        log("    Python environment is installed, but models were skipped.")
+        log("    Re-run without BLENDCAP_SKIP_MODELS once HF access is ready.")
+        write_marker("partial", gpu_type=gpu_type,
+                     extra="cuda" if profile == "cuda128" else "mps",
+                     gpu_description=gpu_desc,
+                     detail="Python environment ready; model download skipped")
+        log()
+        log("INSTALL COMPLETE (environment only) - models pending")
+        return
+
+    extra = ("cuda" if profile == "cuda128"
+             else "rocm" if profile == "rocm71"
+             else "directml" if profile == "dml" else "mps")
+    write_stamp()
+    write_marker("success", gpu_type=gpu_type, extra=extra,
+                 gpu_description=gpu_desc)
+    log()
+    log(_LOG_LINE)
+    log("  INSTALL COMPLETE - BlendCap is ready")
+    log(_LOG_LINE)
+    log("    Restart Blender, then open BlendCap -> Setup.")
+    log("    If Preferences still shows 'not installed', set")
+    log(f"    Dependencies folder to: {DEPS_DIR}")
+    log("")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        log("\n[BlendCap] Interrupted. Re-run to resume.")
+        write_marker("interrupted")
+        sys.exit(130)
