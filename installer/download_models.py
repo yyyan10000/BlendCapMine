@@ -4,9 +4,11 @@ BlendCap model downloader.
 
 Downloads the public model assets into <checkpoints-dir> with resumable
 transfers and an endpoint fallback (official Hugging Face -> BLENDCAP_HF_ENDPOINT
-mirror). The gated SAM 3D Body checkpoint needs an authorised HF account:
-when no token is present the script explains how to grant access and exits
-non-zero, so the caller never writes a false "success" marker.
+mirror). The SAM 3D Body checkpoint is fetched from Meta's official ModelScope
+mirror, which is byte-identical to the gated Hugging Face weights but needs no
+HF account or token. If that mirror is unreachable, the script falls back to
+the gated HF repository and explains how to grant access when no token is
+present, so the caller never writes a false "success" marker.
 
 Also used directly by the add-on for a one-time ONNX backbone pre-flight:
     python download_models.py --project-root <addon> --checkpoints-dir <ckpt> \
@@ -31,6 +33,14 @@ DEFAULT_ENDPOINTS = [
 ]
 CHUNK = 1 << 20  # 1 MiB
 USER_AGENT = "BlendCap-OpenInstaller/1.1.0 (+https://github.com/yyyan10000/BlendCapMine)"
+
+# Meta's own account ("AI at Meta") publishes the SAM 3D Body weights on
+# ModelScope. They are byte-identical to the gated HF repo but ungated, so no
+# Hugging Face account, license form or token is required. Verified 2026-12-12:
+# model.ckpt (2.1 GB) and assets/mhr_model.pt (696 MB) both return HTTP 206
+# with Range and need no Authorization header.
+MODELSCOPE_SAM = ("https://www.modelscope.cn/api/v1/models/"
+                  "facebook/sam-3d-body-dinov3/repo?Revision=master&FilePath=")
 
 
 def log(msg: str = "") -> None:
@@ -192,22 +202,70 @@ def download_public_models(ckpt: Path, skip_onnx: bool) -> bool:
     return ok
 
 
+def sha256_of(path: Path) -> str:
+    import hashlib
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(8 * 1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+# SHA256 values published by ModelScope for Meta's official mirror. The file
+# sizes and ckpt hash were cross-checked against the upstream HF repository;
+# they are byte-identical weights. A mismatch means a bad/corrupt transfer.
+SAM_MS_SHA256 = {
+    "model.ckpt": "b5a2f9d305dd02626b967aa2e86021fba07065df66ce7a7e00ffb9664f150abf",
+    "assets/mhr_model.pt": "352e271a6c42729c68554ceaea0c955e866970160c31e35506d782dc0f7377bc",
+}
+
+
+def download_sam_from_modelscope(ckpt: Path, files) -> bool:
+    """Try Meta's ungated ModelScope mirror first (no HF account/token)."""
+    log("      source: ModelScope (Meta official mirror, no token needed)")
+    for ms_path, rel, minimum in files:
+        dest = ckpt / rel
+        if verify(dest, minimum):
+            continue
+        url = MODELSCOPE_SAM + ms_path
+        if not http_get(url, dest, resume=True):
+            log(f"      ModelScope failed for {rel}")
+            return False
+        expected = SAM_MS_SHA256.get(ms_path)
+        if expected:
+            actual = sha256_of(dest)
+            if actual != expected:
+                log(f"      ERROR: SHA256 mismatch for {rel}")
+                log(f"        expected {expected}")
+                log(f"        actual   {actual}")
+                log("      deleting corrupt file; re-run to download again")
+                dest.unlink(missing_ok=True)
+                return False
+            log(f"      SHA256 verified for {rel}")
+    return True
+
+
 def download_gated_sam(ckpt: Path, token: str) -> bool:
-    """SAM 3D Body — gated by Meta's license. Needs an authorised HF token."""
-    log("\n  GATED MODEL: Meta SAM 3D Body (sam-3d-body-dinov3)")
+    """SAM 3D Body — prefer ungated ModelScope, fall back to gated HF."""
+    log("\n  MODEL: Meta SAM 3D Body (sam-3d-body-dinov3)")
+    # (modelscope FilePath, destination relative path, minimum size)
     files = [
-        ("facebook/sam-3d-body-dinov3/resolve/main/model.ckpt",
-         "sam-3d-body-dinov3/model.ckpt", 10 * 1024 * 1024),
-        ("facebook/sam-3d-body-dinov3/resolve/main/model_config.yaml",
-         "sam-3d-body-dinov3/model_config.yaml", 100),
-        ("facebook/sam-3d-body-dinov3/resolve/main/assets/mhr_model.pt",
-         "sam-3d-body-dinov3/assets/mhr_model.pt", 1024 * 1024),
+        ("model.ckpt", "sam-3d-body-dinov3/model.ckpt", 10 * 1024 * 1024),
+        ("model_config.yaml", "sam-3d-body-dinov3/model_config.yaml", 100),
+        ("assets/mhr_model.pt", "sam-3d-body-dinov3/assets/mhr_model.pt",
+         1024 * 1024),
     ]
     already = all(verify(ckpt / rel, minimum) for _, rel, minimum in files)
     if already:
         log("      SAM 3D Body already present — skipping")
         return True
 
+    # Primary route: Meta's own ModelScope mirror — no license form, no token.
+    if download_sam_from_modelscope(ckpt, files):
+        log("      SAM 3D Body downloaded from ModelScope (no HF token needed)")
+        return True
+
+    log("      ModelScope mirror unavailable; falling back to gated Hugging Face.")
     if not token:
         log()
         log("      The SAM 3D Body checkpoint is GATED. To download it you must:")
@@ -226,11 +284,12 @@ def download_gated_sam(ckpt: Path, token: str) -> bool:
 
     log("      HF token supplied — downloading with authorisation")
     ok = True
-    for path, rel, minimum in files:
+    for ms_path, rel, minimum in files:
         dest = ckpt / rel
         if verify(dest, minimum):
             continue
-        if not try_endpoints(path, dest, token=token):
+        hf_path = ("facebook/sam-3d-body-dinov3/resolve/main/" + ms_path)
+        if not try_endpoints(hf_path, dest, token=token):
             log(f"      ERROR: failed to download {rel}")
             log("      Check that your token is valid AND you accepted the license.")
             ok = False

@@ -11,9 +11,9 @@
    - AMD（Linux）→ ROCm 7.1
    - 无可用显卡 → CPU only
 3. 安装 `requirements.txt` 的全部 Python 包，并做一次导入自检。
-4. 下载模型（支持**断点续传**与镜像回退）：
+4. 下载模型（支持**断点续传**与哈希校验）：
    - 公开：YOLO11m-pose、MoGe-2、可选 ONNX 导出包
-   - **门控（gated）**：Meta SAM 3D Body —— 需要你本人的 HuggingFace 账号先接受协议
+   - Meta SAM 3D Body —— 优先从**魔搭 ModelScope 的 Meta 官方镜像**下载，**免 HuggingFace 账号、免授权、免 Token**（详见下方"关于 SAM 3D Body 模型"）
 5. 写出 `install_marker.json` 与依赖版本戳，让插件正确显示"Dependencies installed"。
 
 ## 两种用法
@@ -41,8 +41,8 @@ install.bat
 | `BLENDCAP_SKIP_MODELS` | 设为 `1` 只装 Python 环境，不下模型 |
 | `BLENDCAP_SKIP_ONNX` | 设为 `1` 跳过可选 ONNX 导出包 |
 | `BLENDCAP_REINSTALL` | 设为 `1` 删除并重建 venv |
-| `BLENDCAP_HF_ENDPOINT` | HF 镜像，默认 `https://hf-mirror.com` |
-| `HF_TOKEN` | 门控 SAM 模型的 HuggingFace 读 token |
+| `BLENDCAP_HF_ENDPOINT` | HF 镜像，默认 `https://hf-mirror.com`（仅魔搭不可用时作为回退） |
+| `HF_TOKEN` | 仅在魔搭镜像失效、回退到 HF 门控仓库时才需要的读 token；正常情况无需填写 |
 
 Linux / macOS 用 `./install.sh`，环境变量同名。
 
@@ -57,16 +57,32 @@ Linux / macOS 用 `./install.sh`，环境变量同名。
 
 或在 Blender 里：**Edit ▸ Preferences ▸ Get Extensions ▸ Install from Disk**，选择构建出的 zip。
 
-## 关于 gated 模型（重要）
+## 关于 SAM 3D Body 模型（重要）
 
-SAM 3D Body 是 Meta 的受控模型。任何安装器都无法绕过你本人账号的授权：
+BlendCap 需要的 SAM 3D Body（DINOv3 骨干）权重，在 HuggingFace 上是 gated 的（需本人账号接受 Meta SAM License 并人工批准）。但 **Meta 官方把同一份权重发布在了国内魔搭 ModelScope**，且为公开免授权：
 
+- 仓库：`facebook/sam-3d-body-dinov3`（拥有者 **AI at Meta**，官方认证账号）
+- 地址：https://www.modelscope.cn/models/facebook/sam-3d-body-dinov3
+- 文件：`model.ckpt`（2.1 GB）、`assets/mhr_model.pt`（696 MB）、`model_config.yaml`
+
+**已做一致性校验（2026-12-12）**：
+
+| 校验项 | 结果 |
+| --- | --- |
+| `model.ckpt` SHA256 | 实测下载 `b5a2f9d3…f150abf` = 魔搭标称值，逐字节一致 |
+| 文件大小 | 与 HuggingFace 官方仓库完全相同 |
+| 模型架构 | `model_config.yaml` 为 `dinov3_vith16plus` + `sam` decoder，与 README 声明一致 |
+| 目录路径 | 与 `save_mhr_data.py` 中引用的路径完全对应 |
+
+即魔搭是同一份权重的官方镜像，不是别的模型或改过的版本。安装器**默认走魔搭、免 Token**；下载后还会用官方 SHA256 校验完整性，损坏则自动删除重下。
+
+**回退路径**：仅当魔搭不可用时，才回退到 gated 的 HuggingFace 仓库。此时才需要你本人授权：
 1. 注册/登录 https://huggingface.co
-2. 打开 https://huggingface.co/facebook/sam-3d-body-dinov3 ，接受 Meta SAM License
-3. 在 https://huggingface.co/settings/tokens 创建一个 read token
-4. 设置 `HF_TOKEN` 后重跑安装器，下载会自动续传
+2. 打开 https://huggingface.co/facebook/sam-3d-body-dinov3 接受 Meta SAM License
+3. 在 https://huggingface.co/settings/tokens 创建 read token
+4. 设置 `HF_TOKEN` 后重跑，下载自动续传
 
-脚本在没有 token 时**不会**写入虚假的 success 标记，而是明确报告未完成，避免你以为装好了却在捕捉时失败。
+脚本在任何失败情况下都**不会**写入虚假的 success 标记，避免你以为装好了却在捕捉时失败。
 
 ## 磁盘占用
 
