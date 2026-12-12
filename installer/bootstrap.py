@@ -51,6 +51,34 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 ADDON_ROOT = Path(os.environ.get("BLENDCAP_ADDON_ROOT", str(HERE.parent))).resolve()
+
+# Self-heal the add-on root. Blender 5.x has two extension layouts:
+#   .../extensions/user_default/blendcap              (real source, has requirements.txt)
+#   .../extensions/.user/user_default/blendcap        (runtime data: deps/ + presets/)
+# Callers (the .bat, or Blender's Install Dependencies button) may point at the
+# wrong one. If the given root has no requirements.txt, search for the real one.
+def _has_requirements(p: Path) -> bool:
+    return (p / "requirements.txt").is_file()
+
+if not _has_requirements(ADDON_ROOT):
+    _candidates = []
+    _appdata = os.environ.get("APPDATA")
+    if _appdata:
+        _base = Path(_appdata) / "Blender Foundation" / "Blender"
+        if _base.is_dir():
+            for _ver in sorted(_base.glob("5.*"), reverse=True):
+                _ext = _ver / "extensions"
+                _candidates += [
+                    _ext / "user_default" / "blendcap",
+                    _ext / ".user" / "user_default" / "blendcap",
+                ]
+    _candidates += [HERE.parent, HERE.parent.parent, HERE.parent.parent / "BlendCapMine-main"]
+    for _c in _candidates:
+        if _has_requirements(_c):
+            print(f"[BlendCap] add-on root auto-corrected: {ADDON_ROOT} -> {_c}")
+            ADDON_ROOT = _c.resolve()
+            break
+
 DEPS_DIR = Path(os.environ.get("BLENDCAP_DEPS_DIR", str(ADDON_ROOT / "deps"))).resolve()
 VENV_DIR = DEPS_DIR / "venv"
 CHECKPOINTS = DEPS_DIR / "checkpoints"
