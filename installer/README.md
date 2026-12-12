@@ -11,6 +11,11 @@
    - AMD（Linux）→ ROCm 7.1
    - 无可用显卡 → CPU only
 3. 安装 `requirements.txt` 的全部 Python 包，并做一次导入自检。
+   - `moge` 依赖来自 GitHub（及其内嵌的 `utils3d` / `pipeline`）。脚本会优先从
+     **codeload** 下载这些固定 commit 的源码包并改为本地安装，**无需 git clone**，
+     因此对国内网络更稳；找不到 codeload 时才回退到系统 git。
+   - 使用 `--index-strategy unsafe-best-match`，避免 `iopath` 等只在 PyPI 上有的包
+     因 PyTorch CUDA 源优先导致解析失败。
 4. 下载模型（支持**断点续传**与哈希校验）：
    - 公开：YOLO11m-pose、MoGe-2、可选 ONNX 导出包
    - Meta SAM 3D Body —— 优先从**魔搭 ModelScope 的 Meta 官方镜像**下载，**免 HuggingFace 账号、免授权、免 Token**（详见下方"关于 SAM 3D Body 模型"）
